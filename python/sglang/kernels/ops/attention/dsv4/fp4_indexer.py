@@ -808,8 +808,16 @@ def _fp4_index_k_tile(
 
 @triton.jit
 def _fp4_index_logits_from_k(q_even, q_odd, w, k_low, k_high, valid):
-    acc = tl.dot(q_even, tl.trans(k_low))  # [H, BLOCK_L] fp32
-    acc += tl.dot(q_odd, tl.trans(k_high))
+    return _fp4_index_logits_from_kt(
+        q_even, q_odd, w, tl.trans(k_low), tl.trans(k_high), valid
+    )
+
+
+@triton.jit
+def _fp4_index_logits_from_kt(q_even, q_odd, w, kt_low, kt_high, valid):
+    """_fp4_index_logits_from_k on keys already transposed to [HALF_D, BLOCK_L]."""
+    acc = tl.dot(q_even, kt_low)  # [H, BLOCK_L] fp32
+    acc += tl.dot(q_odd, kt_high)
     # Same rounding points as _fp4_index_logits_tile.
     s = acc.to(tl.bfloat16).to(tl.float32)
     s = tl.maximum(s, 0.0)
@@ -880,13 +888,18 @@ def _fp4_index_logits_paged_grouped_kernel(
         k_low, k_high = _fp4_index_k_tile(
             table, slots, valid, page_size, cache_stride, BLOCK_L, HALF_D
         )
+        # Transposed here, once per tile: Triton 3.9 otherwise stages the operand
+        # into shared memory again for every row of the group.
+        kt_low, kt_high = tl.trans(k_low), tl.trans(k_high)
         for offset in tl.range(GROUP, loop_unroll_factor=1):
             row = first + offset
             q_even, q_odd, w = _fp4_index_row_query(
                 q, weights, row, stride_qb, stride_qh, stride_wb, H, HALF_D
             )
             visible = cols < tl.minimum(tl.load(lens + row), width)
-            logits = _fp4_index_logits_from_k(q_even, q_odd, w, k_low, k_high, visible)
+            logits = _fp4_index_logits_from_kt(
+                q_even, q_odd, w, kt_low, kt_high, visible
+            )
             tl.store(out + row * out_stride + cols, logits, cols < width)
 
 
